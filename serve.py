@@ -99,6 +99,42 @@ DISABLED_TOOLSETS = [
 ]
 
 
+# Second pass (SECOND_PASS "1"): when hermes ends its work, a new hermes session
+# with an empty context checks and corrects the deliverables. Its query is the
+# task text plus the general checker rule in second_pass.md, which holds no
+# content of any task. It starts only if this much task time is left.
+SECOND_PASS = HERE / "second_pass.md"
+SECOND_PASS_MIN_SEC = 1800
+
+
+def second_pass_wanted(session: taskbridge.Session, done: Any) -> bool:
+  """Tells whether the checker session starts after the first one.
+
+  Args:
+    session: The active task session.
+    done: The `Finished` result of the first hermes run.
+
+  Returns:
+    True when `SECOND_PASS` is "1", the first run ended by itself with exit
+    code 0, the task is not cancelled, and `SECOND_PASS_MIN_SEC` is left.
+  """
+  if os.environ.get("SECOND_PASS", "0") != "1":
+    return False
+  if session.cancelled.is_set() or done.stopped or done.code != 0:
+    return False
+  left = session.time_left()
+  return left is None or left >= SECOND_PASS_MIN_SEC
+
+
+def add_tokens(total: dict[str, int], result: dict[str, Any]) -> None:
+  """Adds the token counts of one hermes `result` event to `total`."""
+  tokens = result.get("tokens")
+  if isinstance(tokens, dict):
+    for key, value in tokens.items():
+      if isinstance(value, int):
+        total[key] = total.get(key, 0) + value
+
+
 def reasoning_effort() -> str:
   """Returns the reasoning level hermes asks the task's model for.
 
@@ -315,51 +351,68 @@ async def solve(session: taskbridge.Session) -> str:
           NO_COLOR="1",
           TERM="dumb",
       )
-      argv = [
-          HERMES,
-          "--yolo",
-          "chat",
-          "--query-file",
-          str(query),
-          "--format",
-          "stream-json",
-          "--model",
-          os.environ["MODEL_NAME"],
-          "--provider",
-          provider,
-          "--ignore-rules",
-          "--source",
-          "tool",
-      ]
-      left = session.time_left()
-      if left is not None:
-        argv += ["--run-budget", str(run_budget(left))]
-      events = Events(session)
-      done = await taskbridge.run_process(
-          argv,
-          session,
-          env=env,
-          cwd=str(home),
-          on_line=events.on_line,
-          stop_before_sec=STOP_BEFORE_SEC,
-          log_prefix="hermes: ",
-      )
-  tokens = events.result.get("tokens")
-  if isinstance(tokens, dict) and tokens:
-    n = {k: v for k, v in tokens.items() if isinstance(v, int)}
+      total: dict[str, int] = {}
+
+      async def run_hermes(query: pathlib.Path) -> tuple[Events, Any]:
+        """Runs one hermes session on `query` and adds its tokens to `total`."""
+        argv = [
+            HERMES,
+            "--yolo",
+            "chat",
+            "--query-file",
+            str(query),
+            "--format",
+            "stream-json",
+            "--model",
+            os.environ["MODEL_NAME"],
+            "--provider",
+            provider,
+            "--ignore-rules",
+            "--source",
+            "tool",
+        ]
+        left = session.time_left()
+        if left is not None:
+          argv += ["--run-budget", str(run_budget(left))]
+        events = Events(session)
+        done = await taskbridge.run_process(
+            argv,
+            session,
+            env=env,
+            cwd=str(home),
+            on_line=events.on_line,
+            stop_before_sec=STOP_BEFORE_SEC,
+            log_prefix="hermes: ",
+        )
+        add_tokens(total, events.result)
+        return events, done
+
+      events, done = await run_hermes(query)
+      answer = events.answer or session.final_message
+      if second_pass_wanted(session, done):
+        await session.log("second pass: the checker session starts")
+        check = home / "check.md"
+        check.write_text(
+            session.instruction + SECOND_PASS.read_text(encoding="utf-8")
+        )
+        # if the checker gives no answer, the first answer stays
+        session.final_message = answer
+        events2, done2 = await run_hermes(check)
+        await session.log(
+            f"second pass: ended with code {done2.code}, answer"
+            f" {'given' if events2.answer else 'not given'}"
+        )
+        answer = events2.answer or session.final_message or answer
+  if total:
     # input_tokens counts cached prompt tokens too
-    read = n.get("cache_read", 0)
+    read = total.get("cache_read", 0)
     await session.usage(
         os.environ["MODEL_NAME"],
         cache_read_tokens=read,
-        output_tokens=n.get("output", 0),
-        input_tokens=n.get("input", 0) + read + n.get("cache_write", 0),
+        output_tokens=total.get("output", 0),
+        input_tokens=total.get("input", 0) + read + total.get("cache_write", 0),
     )
-  return (
-      events.answer
-      or session.final_message
-      or f"hermes exited with code {done.code} without a final answer."
-  )
+  return answer or f"hermes exited with code {done.code} without a final answer."
 
 
 if __name__ == "__main__":
