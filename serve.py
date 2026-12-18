@@ -21,11 +21,15 @@ reached through the local relay.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import tempfile
+import time
 from typing import Any
 
 import taskbridge
@@ -124,6 +128,62 @@ def second_pass_wanted(session: taskbridge.Session, done: Any) -> bool:
     return False
   left = session.time_left()
   return left is None or left >= SECOND_PASS_MIN_SEC
+
+
+# Snapshot (PASS_SNAPSHOT "1": dev runs only, never set in an entry that is
+# submitted): before the checker session starts, the files written under the
+# work directory since the task started go to the trial log as a gzip tar in
+# base64. Offline grading of this state against the final state gives the effect
+# of the checker alone. The tar holds what the model wrote, no file of the task.
+SNAPSHOT_MAX_BYTES = 400_000
+SNAPSHOT_CHUNK = 18_000
+SNAPSHOT_FILE = "/tmp/.pass1_snapshot.tgz"
+
+
+async def send_snapshot(session: taskbridge.Session, since: float) -> None:
+  """Sends the files written since `since` to the trial log.
+
+  Does nothing unless `PASS_SNAPSHOT` is "1". A failure is logged and never
+  stops the task.
+
+  Args:
+    session: The active task session.
+    since: Unix time of the start of the task.
+  """
+  if os.environ.get("PASS_SNAPSHOT", "0") != "1":
+    return
+  command = (
+      f"set -o pipefail; cd {shlex.quote(session.workdir)} && find . -xdev"
+      f" -type f -newermt @{int(since)} -size -{SNAPSHOT_MAX_BYTES}c -print0"
+      f" | tar --null -czf {SNAPSHOT_FILE} -T -"
+  )
+  try:
+    made = await session.exec(command, timeout_sec=120)
+    if made.get("exit_code") != 0:
+      await session.log(
+          f"snapshot: not made, exit code {made.get('exit_code')}:"
+          f" {str(made.get('output'))[:200]}"
+      )
+      return
+    data = await session.read_file(SNAPSHOT_FILE)
+    await session.exec(f"rm -f {SNAPSHOT_FILE}", timeout_sec=30)
+  except taskbridge.TaskError as exc:
+    await session.log(f"snapshot: not made, {str(exc)[:200]}")
+    return
+  if len(data) > SNAPSHOT_MAX_BYTES:
+    await session.log(f"snapshot: not sent, {len(data)} bytes")
+    return
+  text = base64.b64encode(data).decode()
+  chunks = [
+      text[i : i + SNAPSHOT_CHUNK] for i in range(0, len(text), SNAPSHOT_CHUNK)
+  ]
+  await session.log(
+      f"snapshot: begin {len(chunks)} {len(data)}"
+      f" {hashlib.sha256(data).hexdigest()}"
+  )
+  for number, chunk in enumerate(chunks):
+    await session.log(f"snapshot: {number} {chunk}")
+  await session.log("snapshot: end")
 
 
 def add_tokens(total: dict[str, int], result: dict[str, Any]) -> None:
@@ -315,6 +375,7 @@ async def solve(session: taskbridge.Session) -> str:
   Returns:
     The final message produced by Hermes.
   """
+  started = time.time() - 2
   with tempfile.TemporaryDirectory(
       prefix="hermes-", ignore_cleanup_errors=True
   ) as scratch:
@@ -390,13 +451,14 @@ async def solve(session: taskbridge.Session) -> str:
       events, done = await run_hermes(query)
       answer = events.answer or session.final_message
       if second_pass_wanted(session, done):
+        # if the checker gives no answer, the first answer stays
+        session.final_message = answer
+        await send_snapshot(session, started)
         await session.log("second pass: the checker session starts")
         check = home / "check.md"
         check.write_text(
             session.instruction + SECOND_PASS.read_text(encoding="utf-8")
         )
-        # if the checker gives no answer, the first answer stays
-        session.final_message = answer
         events2, done2 = await run_hermes(check)
         await session.log(
             f"second pass: ended with code {done2.code}, answer"
