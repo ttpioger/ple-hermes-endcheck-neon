@@ -27,3 +27,4 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   REASONING_EFFORT: "high"
   SECOND_PASS: "1"
+  PASS_SNAPSHOT: "1"
