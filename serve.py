@@ -130,6 +130,37 @@ def second_pass_wanted(session: taskbridge.Session, done: Any) -> bool:
   return left is None or left >= SECOND_PASS_MIN_SEC
 
 
+# Restart (RESTART_ON_ERROR "1"): when a hermes session ends by itself with an
+# error (exit code not 0), a new hermes session with an empty context continues
+# the work from the files in the working directory. Its query is the task text
+# plus the general note in restart.md, which holds no content of any task. At
+# most RESTART_MAX new sessions start, each only if this much task time is left.
+RESTART = HERE / "restart.md"
+RESTART_MAX = 2
+RESTART_MIN_SEC = 1800
+
+
+def restart_wanted(session: taskbridge.Session, done: Any, count: int) -> bool:
+  """Tells whether a new session starts after one that ended with an error.
+
+  Args:
+    session: The active task session.
+    done: The `Finished` result of the last hermes run.
+    count: The number of restarts made so far.
+
+  Returns:
+    True when `RESTART_ON_ERROR` is "1", fewer than `RESTART_MAX` restarts were
+    made, the last run ended by itself with an exit code other than 0, the task
+    is not cancelled, and `RESTART_MIN_SEC` is left.
+  """
+  if os.environ.get("RESTART_ON_ERROR", "0") != "1" or count >= RESTART_MAX:
+    return False
+  if session.cancelled.is_set() or done.stopped or done.code == 0:
+    return False
+  left = session.time_left()
+  return left is None or left >= RESTART_MIN_SEC
+
+
 # Snapshot (PASS_SNAPSHOT "1": dev runs only, never set in an entry that is
 # submitted): before the checker session starts, the files written under the
 # work directory since the task started go to the trial log as a gzip tar in
@@ -450,6 +481,27 @@ async def solve(session: taskbridge.Session) -> str:
 
       events, done = await run_hermes(query)
       answer = events.answer or session.final_message
+      restarts = 0
+      while restart_wanted(session, done, restarts):
+        restarts += 1
+        # if the new session gives no answer, the last answer stays
+        session.final_message = answer
+        if restarts == 1:
+          await send_snapshot(session, started)
+        await session.log(
+            f"restart: session {restarts + 1} starts, the last one ended with"
+            f" code {done.code}"
+        )
+        again = home / f"restart{restarts}.md"
+        again.write_text(
+            session.instruction + RESTART.read_text(encoding="utf-8")
+        )
+        events, done = await run_hermes(again)
+        await session.log(
+            f"restart: session {restarts + 1} ended with code {done.code},"
+            f" answer {'given' if events.answer else 'not given'}"
+        )
+        answer = events.answer or session.final_message or answer
       if second_pass_wanted(session, done):
         # if the checker gives no answer, the first answer stays
         session.final_message = answer
