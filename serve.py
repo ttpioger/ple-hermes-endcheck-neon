@@ -161,6 +161,64 @@ def restart_wanted(session: taskbridge.Session, done: Any, count: int) -> bool:
   return left is None or left >= RESTART_MIN_SEC
 
 
+# Empty delivery (RESTART_ON_EMPTY "1"): when a hermes session ends by itself
+# with exit code 0 and no file under the work directory is newer than the start
+# of the task, a new hermes session with an empty context does the task again.
+# Its query is the task text plus the general note in empty.md, which holds no
+# content of any task. The check does not run for a task with MCP servers: such
+# a task can deliver through a tool, and a second session could repeat an
+# action. Restarts of both kinds share the limit RESTART_MAX.
+EMPTY = HERE / "empty.md"
+
+
+async def empty_wanted(
+    session: taskbridge.Session, done: Any, count: int, since: float
+) -> bool:
+  """Tells whether a new session starts after one that wrote no file.
+
+  Args:
+    session: The active task session.
+    done: The `Finished` result of the last hermes run.
+    count: The number of restarts made so far.
+    since: Unix time of the start of the task.
+
+  Returns:
+    True when `RESTART_ON_EMPTY` is "1", fewer than `RESTART_MAX` restarts were
+    made, the last run ended by itself with exit code 0, the task is not
+    cancelled, it has no MCP server, `RESTART_MIN_SEC` is left, and the work
+    directory holds no file newer than `since`. False when the check fails.
+  """
+  if os.environ.get("RESTART_ON_EMPTY", "0") != "1" or count >= RESTART_MAX:
+    return False
+  if session.cancelled.is_set() or done.stopped or done.code != 0:
+    return False
+  if session.mcp_servers:
+    return False
+  left = session.time_left()
+  if left is not None and left < RESTART_MIN_SEC:
+    return False
+  command = (
+      f"set -o pipefail; find {shlex.quote(session.workdir)} -xdev -type f"
+      f" -newermt @{int(since)} -print -quit | wc -c"
+  )
+  try:
+    found = await session.exec(command, timeout_sec=120)
+  except taskbridge.TaskError as exc:
+    await session.log(f"empty check: not made, {str(exc)[:200]}")
+    return False
+  size = str(found.get("output") or "").strip()
+  failed = found.get("exit_code") != 0 or found.get("timed_out")
+  if failed or not size.isdigit():
+    await session.log(
+        f"empty check: not made, exit code {found.get('exit_code')}"
+    )
+    return False
+  await session.log(
+      "empty check: no new file" if size == "0" else "empty check: new file"
+  )
+  return size == "0"
+
+
 # Snapshot (PASS_SNAPSHOT "1": dev runs only, never set in an entry that is
 # submitted): before the checker session starts, the files written under the
 # work directory since the task started go to the trial log as a gzip tar in
@@ -482,20 +540,23 @@ async def solve(session: taskbridge.Session) -> str:
       events, done = await run_hermes(query)
       answer = events.answer or session.final_message
       restarts = 0
-      while restart_wanted(session, done, restarts):
-        restarts += 1
-        # if the new session gives no answer, the last answer stays
+      while True:
+        # if a check or the new session gives no answer, the last answer stays
         session.final_message = answer
+        if restart_wanted(session, done, restarts):
+          note, cause = RESTART, f"ended with code {done.code}"
+        elif await empty_wanted(session, done, restarts, started):
+          note, cause = EMPTY, "wrote no file"
+        else:
+          break
+        restarts += 1
         if restarts == 1:
           await send_snapshot(session, started)
         await session.log(
-            f"restart: session {restarts + 1} starts, the last one ended with"
-            f" code {done.code}"
+            f"restart: session {restarts + 1} starts, the last one {cause}"
         )
         again = home / f"restart{restarts}.md"
-        again.write_text(
-            session.instruction + RESTART.read_text(encoding="utf-8")
-        )
+        again.write_text(session.instruction + note.read_text(encoding="utf-8"))
         events, done = await run_hermes(again)
         await session.log(
             f"restart: session {restarts + 1} ended with code {done.code},"
