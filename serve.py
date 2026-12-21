@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import tempfile
@@ -217,6 +218,96 @@ async def empty_wanted(
       "empty check: no new file" if size == "0" else "empty check: new file"
   )
   return size == "0"
+
+
+# Named path (RESTART_ON_MISSING "1"): when a hermes session ends by itself with
+# exit code 0 and the task text names one deliverable path, the harness checks
+# that path in the task container. If nothing is there, a new hermes session
+# with an empty context gets the task text plus the note in missing.md. The note
+# gets the path and a list of the files that were written since the task
+# started, so the new session can see where the earlier work is. The rule for
+# the path comes from the wording of the task text only; the note holds no
+# content of any task. A task text that names no path, or more than one, gets no
+# check. Not for a task with MCP servers. The limit RESTART_MAX is shared.
+MISSING = HERE / "missing.md"
+NAMED_PATH = re.compile(
+    r"deliverables?\s+(?:to|at|in|under)\s+`(/[^`\s]+)`", re.IGNORECASE
+)
+LIST_MAX = 40
+
+
+def named_path(instruction: str) -> str | None:
+  """Returns the one deliverable path that the task text names, else None."""
+  found = set(NAMED_PATH.findall(instruction))
+  return found.pop() if len(found) == 1 else None
+
+
+async def missing_wanted(
+    session: taskbridge.Session, done: Any, count: int, since: float
+) -> tuple[str, str] | None:
+  """Tells whether a new session starts because the named path is empty.
+
+  Args:
+    session: The active task session.
+    done: The `Finished` result of the last hermes run.
+    count: The number of restarts made so far.
+    since: Unix time of the start of the task.
+
+  Returns:
+    `(path, files)` when `RESTART_ON_MISSING` is "1", fewer than `RESTART_MAX`
+    restarts were made, the last run ended by itself with exit code 0, the task
+    is not cancelled, it has no MCP server, `RESTART_MIN_SEC` is left, the task
+    text names one deliverable path, and that path is absent, an empty file, or
+    a directory without a file. `files` lists the files written since `since`.
+    None in every other case, also when the check fails.
+  """
+  if os.environ.get("RESTART_ON_MISSING", "0") != "1" or count >= RESTART_MAX:
+    return None
+  if session.cancelled.is_set() or done.stopped or done.code != 0:
+    return None
+  if session.mcp_servers:
+    return None
+  left = session.time_left()
+  if left is not None and left < RESTART_MIN_SEC:
+    return None
+  path = named_path(session.instruction)
+  if path is None:
+    await session.log("delivery check: no named path")
+    return None
+  command = (
+      f"set -o pipefail; p={shlex.quote(path)};"
+      ' if [ -d "$p" ]; then find "$p" -type f -print -quit | wc -c;'
+      ' elif [ -s "$p" ]; then echo 1; else echo 0; fi'
+  )
+  try:
+    found = await session.exec(command, timeout_sec=120)
+  except taskbridge.TaskError as exc:
+    await session.log(f"delivery check: not made, {str(exc)[:200]}")
+    return None
+  size = str(found.get("output") or "").strip()
+  failed = found.get("exit_code") != 0 or found.get("timed_out")
+  if failed or not size.isdigit():
+    await session.log(
+        f"delivery check: not made, exit code {found.get('exit_code')}"
+    )
+    return None
+  if size != "0":
+    await session.log("delivery check: named path present")
+    return None
+  await session.log("delivery check: named path missing")
+  listing = (
+      f"cd {shlex.quote(session.workdir)} && find . -xdev -type f"
+      f" -newermt @{int(since)} -printf '%p (%s bytes)\\n' | sort"
+      f" | head -n {LIST_MAX}"
+  )
+  files = ""
+  try:
+    listed = await session.exec(listing, timeout_sec=120)
+    if listed.get("exit_code") == 0 and not listed.get("timed_out"):
+      files = str(listed.get("output") or "").strip()
+  except taskbridge.TaskError:
+    pass
+  return path, files[:6000] or "(no file found)"
 
 
 # Snapshot (PASS_SNAPSHOT "1": dev runs only, never set in an entry that is
@@ -548,7 +639,10 @@ async def solve(session: taskbridge.Session) -> str:
         elif await empty_wanted(session, done, restarts, started):
           note, cause = EMPTY, "wrote no file"
         else:
-          break
+          missing = await missing_wanted(session, done, restarts, started)
+          if missing is None:
+            break
+          note, cause = MISSING, "left no file at the named path"
         restarts += 1
         if restarts == 1:
           await send_snapshot(session, started)
@@ -556,7 +650,11 @@ async def solve(session: taskbridge.Session) -> str:
             f"restart: session {restarts + 1} starts, the last one {cause}"
         )
         again = home / f"restart{restarts}.md"
-        again.write_text(session.instruction + note.read_text(encoding="utf-8"))
+        text = note.read_text(encoding="utf-8")
+        if note is MISSING:
+          text = text.replace("{path}", missing[0])
+          text = text.replace("{files}", missing[1])
+        again.write_text(session.instruction + text)
         events, done = await run_hermes(again)
         await session.log(
             f"restart: session {restarts + 1} ended with code {done.code},"
