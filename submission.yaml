@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: ple-hermes-path-neon
+name: ple-hermes-path-neon-dev
 model_api: google-cloud/gemini-4-neon
 install: >-
   git clone --depth 1 --branch v0.22.2 https://github.com/NousResearch/hermes-agent /opt/harness/hermes
@@ -30,4 +30,4 @@ env:
   RESTART_ON_ERROR: "1"
   RESTART_ON_EMPTY: "1"
   RESTART_ON_MISSING: "1"
-  PASS_SNAPSHOT: "0"
+  PASS_SNAPSHOT: "1"
