@@ -532,6 +532,7 @@ class Events:
 
   def __init__(self, session: taskbridge.Session):
     self.session, self.result, self.tail = session, {}, []
+    self.tools: dict[str, int] = {}  # tool name -> calls, for the log line
 
   async def on_line(self, line: bytes) -> None:
     """Processes one line of stream-json output from Hermes.
@@ -548,6 +549,11 @@ class Events:
       self.result = event
     elif kind in ("tool_use", "tool_result"):
       self.tail = []
+      name = str(event.get("name"))
+      if kind == "tool_result" and event.get("is_error"):
+        name += " failed"
+      if kind == "tool_use" or event.get("is_error"):
+        self.tools[name] = self.tools.get(name, 0) + 1
     elif kind == "text" and isinstance(event.get("text"), str):
       self.tail.append(event["text"])
       self.session.final_message = (
@@ -641,6 +647,8 @@ async def solve(session: taskbridge.Session) -> str:
             log_prefix="hermes: ",
         )
         add_tokens(total, events.result)
+        # names and numbers only, no content of the task
+        await session.log(f"tools: {json.dumps(events.tools, sort_keys=True)}")
         return events, done
 
       events, done = await run_hermes(query)
