@@ -49,6 +49,10 @@ INLINE_BYTES = 33_000
 # a longer command runs from a script file: Linux caps one argument at 128 KiB
 ARG_BYTES = 100_000
 LARGE = "__task_output_in_file__"
+# Long side up to which hermes's image tool keeps a picture as it is (VISION
+# "1"). Hermes's own limit is 1568, and it halves every picture above it: a
+# sheet of 1600 x 1100 pixels becomes 800 x 550, and small text is lost.
+VISION_MAX_PIXELS = 4096
 # the relay is local: skip any HTTP proxy
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -263,3 +267,11 @@ def register(ctx):
     ctx: The Hermes plugin registration context.
   """
   ctx.register_terminal_environment_provider(TaskEnvironmentProvider())
+  if os.environ.get("VISION") == "1":
+    from tools import vision_tools  # pylint: disable=g-import-not-at-top
+
+    # pylint: disable-next=protected-access
+    if not isinstance(vision_tools._EMBED_MAX_DIMENSION, int):
+      raise RuntimeError("hermes's image size limit has another form")
+    # pylint: disable-next=protected-access
+    vision_tools._EMBED_MAX_DIMENSION = VISION_MAX_PIXELS

@@ -102,6 +102,14 @@ DISABLED_TOOLSETS = [
     "kanban",
     "connections",
 ]
+# VISION "1": hermes's image tool (`vision_analyze`) is on, and hermes is told
+# that the model reads images. Without that entry hermes looks the model up in an
+# online catalogue, which the serve container cannot reach, and then sends the
+# picture to a side call that gives back only a text description.
+VISION = os.environ.get("VISION") == "1"
+# Base64 size up to which a picture stays as it is; hermes's default is 256 KB. The
+# limit in pixels is VISION_MAX_PIXELS in task_env.
+VISION_EMBED_BYTES = 2 * 1024 * 1024
 
 
 # Second pass (SECOND_PASS "1"): when hermes ends its work, a new hermes session
@@ -431,7 +439,11 @@ def model_provider() -> tuple[str, dict[str, Any], dict[str, str]]:
   return (
       OPENAI_PROVIDER,
       {
-          "model": {"default": name, "provider": OPENAI_PROVIDER},
+          "model": {
+              "default": name,
+              "provider": OPENAI_PROVIDER,
+              **({"supports_vision": True} if VISION else {}),
+          },
           "providers": {OPENAI_PROVIDER: entry},
       },
       env,
@@ -483,7 +495,9 @@ def hermes_config(
       "toolsets": ["hermes-cli"],
       "agent": {
           "max_turns": MAX_TURNS,
-          "disabled_toolsets": DISABLED_TOOLSETS,
+          "disabled_toolsets": [
+              t for t in DISABLED_TOOLSETS if not (VISION and t == "vision")
+          ],
           "reasoning_effort": reasoning_effort(),
       },
       "memory": {"memory_enabled": False, "user_profile_enabled": False},
@@ -496,6 +510,7 @@ def hermes_config(
           "compression": summary_route(),
           "vision": {"timeout": AUX_TIMEOUT_SEC},
       },
+      **({"vision": {"embed_target_bytes": VISION_EMBED_BYTES}} if VISION else {}),
       "curator": {"enabled": False},
       "security": {"allow_lazy_installs": False},
       "updates": {"check": False},
