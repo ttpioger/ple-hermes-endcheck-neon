@@ -1,71 +1,89 @@
-# hermes-opus: Hermes Agent on Claude Opus 5.5
+# ple-hermes-endcheck-neon: Hermes Agent on Gemini 4 Neon, with restart guards, pictures and an end check
 
-Wraps [hermes-agent](https://github.com/NousResearch/hermes-agent)
-(`v0.22.2`) as a harness running on the Google-sponsored
-`google-cloud/claude-opus-5-5` model.
+This entry wraps [hermes-agent](https://github.com/NousResearch/hermes-agent)
+(`v0.22.2`, commit pinned in `submission.yaml`) as a harness for the
+Google-sponsored model `google-cloud/gemini-4-neon`. It starts from the
+organisers' sample `sample_submissions/hermes-opus`. `taskbridge.py`,
+`thinking_patch.py` and the `install` command are the same as in the sample.
+
+## What the entry adds to the sample
+
+All parts are general. No file of the entry holds content of a task. The harness
+never reads a grader file. The log lines of the entry hold counts and states
+only, no text of a task and no content of a file.
+
+| Part | Switch in `submission.yaml` | What it does |
+|---|---|---|
+| Restart on error | `RESTART_ON_ERROR: "1"` | A Hermes session that ends with an error gets a successor. The new session has an empty context and continues from the files in the work directory. Its query is the task text plus `restart.md`. |
+| Restart on no file | `RESTART_ON_EMPTY: "1"` | A session that ends normally but wrote no file gets a successor (`empty.md`). |
+| Restart on missing deliverable | `RESTART_ON_MISSING: "1"` | When the task text names one deliverable path and that path is empty after a normal end, a successor gets the path and a list of the files written (`missing.md`). |
+| Pictures | `VISION: "1"` | Hermes's image tool is on. Hermes is told that the model reads images, so a picture goes to the model itself, not to a side call that gives back a text description. Pictures keep their size up to 4096 pixels and 2 MB. |
+| End check | `END_CHECK: "1"` | After a normal end, `endcheck.py` opens the delivered files. It uses the Python standard library only and makes no model call. Only with a finding, the same Hermes session continues for at most 12 rounds with `broken.md`. |
+| Thinking level | `REASONING_EFFORT: "high"` | The level that the model calls ask for. |
+
+Limits of the guards: at most 2 restarts for each task, each only if 1800 s of
+task time are left. For a task with MCP servers, only the restart on error runs:
+such a task can deliver through a tool, and a second session could repeat an
+action. The end check starts only if 900 s are left. The answer of the work
+session stays the final message.
+
+### What the end check finds
+
+A delivered file is a new file whose name the task text contains, or a new file
+under the one deliverable path that the task text names.
+
+- A file that does not open as its format (JSON, CSV, zip and its members, Office
+  and OpenDocument files, PDF, DXF, XML, SVG, pictures, empty text files).
+- A name that is missing against a template of the task with the same file name
+  (keys of a JSON template, columns of a CSV template, sheets of an XLSX template).
+- A column that the task text states for a CSV file and that the file does not have.
+- Three or more cells that hold words such as "per clause" or "TBD" in place of a value.
+
+When it finds nothing, the cost is two file searches and the file reads. No
+model call is made.
 
 ## How it works
 
 For each task, `serve.py`:
 
-1. Creates an isolated Hermes home directory containing `config.yaml` and the `task_env` plugin.
-2. Starts a `taskbridge.Relay` so the `hermes` subprocess can communicate with the task container over local HTTP.
-3. Runs `hermes chat --query-file <instruction> --format stream-json` with a `--run-budget` sized so that Hermes's wrap-up notice (sent at 80% of the budget, telling the model to stop verifying and deliver) arrives `BUDGET_MARGIN_SEC` before the task deadline.
-4. Returns Hermes's final response as `final_message` and logs token usage.
+1. Creates an isolated Hermes home directory with `config.yaml` and the `task_env` plugin.
+2. Starts a `taskbridge.Relay`, so the `hermes` subprocess reaches the task container over local HTTP.
+3. Runs `hermes chat --query-file <instruction> --format stream-json` with a `--run-budget`, so Hermes's wrap-up notice arrives before the task deadline.
+4. Applies the restart guards, then the end check.
+5. Returns the final answer as `final_message` and reports the token usage.
 
-The `task_env/` plugin implements a custom Hermes terminal backend that executes
-every shell command inside the task container via the relay. Because Hermes runs
-its file tools (`read_file`, `write_file`, `patch`, `search_files`) through
-the terminal backend, file operations automatically target the task container
-too. When a task provides MCP servers, `serve.py` registers their relay URLs
-under `mcp_servers` in `config.yaml` so Hermes exposes their tools to the model.
+The `task_env/` plugin is a Hermes terminal backend. It runs every shell command
+in the task container through the relay. Hermes's file tools use the terminal
+backend, so they also work in the task container. When a task has MCP servers,
+`serve.py` puts their relay URLs into `config.yaml`.
 
-Built-in Hermes toolsets that require internet access, a browser, a GUI desktop,
-or human interaction (`web`, `browser`, `vision`, `image_gen`, `clarify`,
-etc.) are disabled in `serve.py`.
+Hermes toolsets that need the internet, a browser, a desktop or a person are
+off (`DISABLED_TOOLSETS` in `serve.py`).
 
-Two Hermes behaviors are adjusted for the evaluation gateway, which Hermes
-otherwise treats as a third-party endpoint:
-
-- By default, Hermes strips Claude's prior thinking blocks whenever the base URL
-  is not `api.anthropic.com`, forcing Claude to re-derive its reasoning on every
-  turn. At build time, `install` runs `thinking_patch.py` to teach Hermes to
-  preserve signed thinking blocks when `HERMES_NATIVE_THINKING_BASE_URL` matches
-  `ANTHROPIC_BASE_URL` (the build fails if the patch does not apply cleanly).
-- Hermes's Anthropic adapter blocks auxiliary calls to non-`api.anthropic.com`
-  URLs, which would cause context-compression summarization to fail and drop
-  middle turns. `serve.py` routes compression summaries through the
-  OpenAI-compatible `MODEL_BASE_URL` instead (`auxiliary.compression` in
-  `config.yaml`).
-
-`serve.py` also sets a 1-hour request timeout and a 30-minute stream-idle
-timeout in `config.yaml` and the `HERMES_*_TIMEOUT` environment variables so
-long max-effort reasoning pauses are not cut short. It requests each model's
-highest reasoning effort (`max` for Claude and GLM 5.2, and `high` for other
-models; the model proxy strips `reasoning_effort` for models that do not
-support it).
+## Files
 
 | File | Purpose |
 |---|---|
-| `submission.yaml` | Clones the pinned `hermes-agent` release (checking its commit), installs it into `/opt/harness/venv` with `uv`, patches it, and runs `serve.py` |
-| `thinking_patch.py` | Install-time patch so Hermes sends Claude's earlier thinking back on the evaluation gateway |
-| `serve.py` | Generates per-task Hermes config, launches `hermes`, and returns its final output |
-| `task_env/` | Hermes terminal backend plugin that routes shell and file operations to the task container |
-| `taskbridge.py` | Serve protocol and local HTTP relay (shared across Python samples) |
+| `submission.yaml` | Clones the pinned `hermes-agent` release, checks its commit, installs it into `/opt/harness/venv` with `uv` from its lock file, patches it, and starts `serve.py` |
+| `serve.py` | Per-task Hermes configuration, the Hermes run, the restart guards and the end check |
+| `endcheck.py` | The checks of the end check (standard library only) |
+| `restart.md`, `empty.md`, `missing.md`, `broken.md` | The general notes for a successor session and for the repair |
+| `task_env/` | Hermes terminal backend that sends shell and file operations to the task container; also keeps the size of pictures |
+| `taskbridge.py` | Serve protocol and local HTTP relay (from the sample) |
+| `thinking_patch.py` | Install-time patch of the sample; it has an effect only for Claude models |
+| `LICENSE` | Apache License 2.0 |
 
-Note: `serve.py` needs only `websockets` (via `taskbridge.py`), which `hermes-agent`'s lockfile already installs. It writes `config.yaml` as JSON, which YAML parsers also read, because Hermes does not install PyYAML.
+`serve.py` needs only `websockets`, which the lock file of `hermes-agent`
+installs. No other dependency is added.
 
-## Customizing
+## Tests
 
-To switch models, change `model_api` in `submission.yaml` to any model in
-[`docs/models.md`](../../docs/models.md). `serve.py` routes Claude models
-(`google-cloud/claude-*`, or `anthropic/<model>` in a local run with your own
-`ANTHROPIC_API_KEY`) through Hermes's native Anthropic provider, and all other
-models through its OpenAI-compatible provider using `MODEL_BASE_URL`.
+An offline test with the real `hermes` program and a scripted model covers the
+end check and the guards: clean files, a broken JSON file, cells with words in
+place of values, a missing template name, a repair that fails, the limit of 12
+rounds, the switch off, an MCP task, scratch files, and too little time left.
 
-In `serve.py`, you can also tune `MAX_TURNS` (maximum tool-calling turns,
-500 by default as in Hermes, so the task's time limit ends a run),
-`BUDGET_MARGIN_SEC` (how early before the task deadline Hermes is told to wrap
-up), `AUX_TIMEOUT_SEC` (the timeout of the compressor's summary call),
-`REQUEST_TIMEOUT_SEC` and `STREAM_IDLE_SEC` (the model calls' timeouts), and
-`DISABLED_TOOLSETS`.
+## Licence
+
+Apache License 2.0. See `LICENSE`. The files from the sample keep their
+copyright header.

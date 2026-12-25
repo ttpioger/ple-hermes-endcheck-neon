@@ -21,8 +21,6 @@ reached through the local relay.
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import os
 import pathlib
@@ -111,33 +109,6 @@ VISION = os.environ.get("VISION") == "1"
 # Base64 size up to which a picture stays as it is; hermes's default is 256 KB. The
 # limit in pixels is VISION_MAX_PIXELS in task_env.
 VISION_EMBED_BYTES = 2 * 1024 * 1024
-
-
-# Second pass (SECOND_PASS "1"): when hermes ends its work, a new hermes session
-# with an empty context checks and corrects the deliverables. Its query is the
-# task text plus the general checker rule in second_pass.md, which holds no
-# content of any task. It starts only if this much task time is left.
-SECOND_PASS = HERE / "second_pass.md"
-SECOND_PASS_MIN_SEC = 1800
-
-
-def second_pass_wanted(session: taskbridge.Session, done: Any) -> bool:
-  """Tells whether the checker session starts after the first one.
-
-  Args:
-    session: The active task session.
-    done: The `Finished` result of the first hermes run.
-
-  Returns:
-    True when `SECOND_PASS` is "1", the first run ended by itself with exit
-    code 0, the task is not cancelled, and `SECOND_PASS_MIN_SEC` is left.
-  """
-  if os.environ.get("SECOND_PASS", "0") != "1":
-    return False
-  if session.cancelled.is_set() or done.stopped or done.code != 0:
-    return False
-  left = session.time_left()
-  return left is None or left >= SECOND_PASS_MIN_SEC
 
 
 # Restart (RESTART_ON_ERROR "1"): when a hermes session ends by itself with an
@@ -319,21 +290,6 @@ async def missing_wanted(
   return path, files[:6000] or "(no file found)"
 
 
-# First-session rules (FIRST_RULES "1"): the general work rules in first.md are
-# added to the task text of every session that starts with an empty context.
-# They ask for a check script that reads the saved files, a program search when
-# the task states an objective, and small edits. The file holds no content of
-# any task.
-FIRST = HERE / "first.md"
-
-
-def task_text(session: taskbridge.Session) -> str:
-  """Returns the task text, with the work rules when `FIRST_RULES` is "1"."""
-  if os.environ.get("FIRST_RULES", "0") != "1":
-    return session.instruction
-  return session.instruction + FIRST.read_text(encoding="utf-8")
-
-
 # End check (END_CHECK "1"): when the work has ended by itself, a program in
 # endcheck.py (standard library, no model call) opens the delivered files. A
 # delivered file is a new file whose name the task text contains, or a new file
@@ -454,62 +410,6 @@ def end_check_wanted(session: taskbridge.Session, done: Any) -> bool:
     return False
   left = session.time_left()
   return left is None or left >= END_MIN_SEC
-
-
-# Snapshot (PASS_SNAPSHOT "1": dev runs only, never set in an entry that is
-# submitted): before the checker session starts, the files written under the
-# work directory since the task started go to the trial log as a gzip tar in
-# base64. Offline grading of this state against the final state gives the effect
-# of the checker alone. The tar holds what the model wrote, no file of the task.
-SNAPSHOT_MAX_BYTES = 400_000
-SNAPSHOT_CHUNK = 18_000
-SNAPSHOT_FILE = "/tmp/.pass1_snapshot.tgz"
-
-
-async def send_snapshot(session: taskbridge.Session, since: float) -> None:
-  """Sends the files written since `since` to the trial log.
-
-  Does nothing unless `PASS_SNAPSHOT` is "1". A failure is logged and never
-  stops the task.
-
-  Args:
-    session: The active task session.
-    since: Unix time of the start of the task.
-  """
-  if os.environ.get("PASS_SNAPSHOT", "0") != "1":
-    return
-  command = (
-      f"set -o pipefail; cd {shlex.quote(session.workdir)} && find . -xdev"
-      f" -type f -newermt @{int(since)} -size -{SNAPSHOT_MAX_BYTES}c -print0"
-      f" | tar --null -czf {SNAPSHOT_FILE} -T -"
-  )
-  try:
-    made = await session.exec(command, timeout_sec=120)
-    if made.get("exit_code") != 0:
-      await session.log(
-          f"snapshot: not made, exit code {made.get('exit_code')}:"
-          f" {str(made.get('output'))[:200]}"
-      )
-      return
-    data = await session.read_file(SNAPSHOT_FILE)
-    await session.exec(f"rm -f {SNAPSHOT_FILE}", timeout_sec=30)
-  except taskbridge.TaskError as exc:
-    await session.log(f"snapshot: not made, {str(exc)[:200]}")
-    return
-  if len(data) > SNAPSHOT_MAX_BYTES:
-    await session.log(f"snapshot: not sent, {len(data)} bytes")
-    return
-  text = base64.b64encode(data).decode()
-  chunks = [
-      text[i : i + SNAPSHOT_CHUNK] for i in range(0, len(text), SNAPSHOT_CHUNK)
-  ]
-  await session.log(
-      f"snapshot: begin {len(chunks)} {len(data)}"
-      f" {hashlib.sha256(data).hexdigest()}"
-  )
-  for number, chunk in enumerate(chunks):
-    await session.log(f"snapshot: {number} {chunk}")
-  await session.log("snapshot: end")
 
 
 def add_tokens(total: dict[str, int], result: dict[str, Any]) -> None:
@@ -671,7 +571,6 @@ class Events:
   def __init__(self, session: taskbridge.Session, quiet: bool = False):
     self.session, self.result, self.tail = session, {}, []
     self.quiet = quiet  # True: the text is not the session's final message
-    self.tools: dict[str, int] = {}  # tool name -> calls, for the log line
 
   async def on_line(self, line: bytes) -> None:
     """Processes one line of stream-json output from Hermes.
@@ -688,11 +587,6 @@ class Events:
       self.result = event
     elif kind in ("tool_use", "tool_result"):
       self.tail = []
-      name = str(event.get("name"))
-      if kind == "tool_result" and event.get("is_error"):
-        name += " failed"
-      if kind == "tool_use" or event.get("is_error"):
-        self.tools[name] = self.tools.get(name, 0) + 1
     elif kind == "text" and isinstance(event.get("text"), str):
       self.tail.append(event["text"])
       if not self.quiet:
@@ -728,7 +622,7 @@ async def solve(session: taskbridge.Session) -> str:
     (home / "cache").mkdir()
     (home / "cache" / "terminal-output").touch()
     query = home / "task.md"
-    query.write_text(task_text(session))
+    query.write_text(session.instruction)
     provider, model, model_env = model_provider()
     async with taskbridge.Relay(session) as relay:
       # written as JSON, which is valid YAML, so serve.py does not need PyYAML
@@ -800,8 +694,6 @@ async def solve(session: taskbridge.Session) -> str:
             log_prefix="hermes: ",
         )
         add_tokens(total, events.result)
-        # names and numbers only, no content of the task
-        await session.log(f"tools: {json.dumps(events.tools, sort_keys=True)}")
         return events, done
 
       events, done = await run_hermes(query)
@@ -820,8 +712,6 @@ async def solve(session: taskbridge.Session) -> str:
             break
           note, cause = MISSING, "left no file at the named path"
         restarts += 1
-        if restarts == 1:
-          await send_snapshot(session, started)
         await session.log(
             f"restart: session {restarts + 1} starts, the last one {cause}"
         )
@@ -830,7 +720,7 @@ async def solve(session: taskbridge.Session) -> str:
         if note is MISSING:
           text = text.replace("{path}", missing[0])
           text = text.replace("{files}", missing[1])
-        again.write_text(task_text(session) + text)
+        again.write_text(session.instruction + text)
         events, done = await run_hermes(again)
         await session.log(
             f"restart: session {restarts + 1} ended with code {done.code},"
@@ -845,7 +735,6 @@ async def solve(session: taskbridge.Session) -> str:
         elif findings:
           # the answer of the work session stays the final message
           session.final_message = answer
-          await send_snapshot(session, started)
           lines = "\n".join(
               f"- `{path}`: {detail}"
               for _, path, detail in findings[:END_MAX_FINDINGS]
@@ -861,21 +750,6 @@ async def solve(session: taskbridge.Session) -> str:
               f" findings after {'unknown' if after is None else len(after)}"
           )
           session.final_message = answer
-      if second_pass_wanted(session, done):
-        # if the checker gives no answer, the first answer stays
-        session.final_message = answer
-        await send_snapshot(session, started)
-        await session.log("second pass: the checker session starts")
-        check = home / "check.md"
-        check.write_text(
-            session.instruction + SECOND_PASS.read_text(encoding="utf-8")
-        )
-        events2, done2 = await run_hermes(check)
-        await session.log(
-            f"second pass: ended with code {done2.code}, answer"
-            f" {'given' if events2.answer else 'not given'}"
-        )
-        answer = events2.answer or session.final_message or answer
   if total:
     # input_tokens counts cached prompt tokens too
     read = total.get("cache_read", 0)

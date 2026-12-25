@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: ple-hermes-rules-neon-dev
+name: ple-hermes-endcheck-neon
 model_api: google-cloud/gemini-4-neon
 install: >-
   git clone --depth 1 --branch v0.22.2 https://github.com/NousResearch/hermes-agent /opt/harness/hermes
@@ -26,11 +26,8 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   REASONING_EFFORT: "high"
-  SECOND_PASS: "0"
   RESTART_ON_ERROR: "1"
   RESTART_ON_EMPTY: "1"
   RESTART_ON_MISSING: "1"
-  PASS_SNAPSHOT: "1"
   VISION: "1"
-  FIRST_RULES: "1"
   END_CHECK: "1"
