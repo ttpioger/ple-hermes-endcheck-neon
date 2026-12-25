@@ -33,6 +33,7 @@ import tempfile
 import time
 from typing import Any
 
+import endcheck
 import taskbridge
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -318,6 +319,143 @@ async def missing_wanted(
   return path, files[:6000] or "(no file found)"
 
 
+# First-session rules (FIRST_RULES "1"): the general work rules in first.md are
+# added to the task text of every session that starts with an empty context.
+# They ask for a check script that reads the saved files, a program search when
+# the task states an objective, and small edits. The file holds no content of
+# any task.
+FIRST = HERE / "first.md"
+
+
+def task_text(session: taskbridge.Session) -> str:
+  """Returns the task text, with the work rules when `FIRST_RULES` is "1"."""
+  if os.environ.get("FIRST_RULES", "0") != "1":
+    return session.instruction
+  return session.instruction + FIRST.read_text(encoding="utf-8")
+
+
+# End check (END_CHECK "1"): when the work has ended by itself, a program in
+# endcheck.py (standard library, no model call) opens the delivered files. A
+# delivered file is a new file whose name the task text contains, or a new file
+# under the one deliverable path that the task text names. A finding is a file
+# that does not open as its format, a missing name of the given template with
+# the same file name, a missing column that the task text states, or cells that
+# hold words such as "per clause" in place of a value. Only with a finding, the
+# same hermes session goes on for at most END_TURNS rounds with the note in
+# broken.md. The answer of the first session stays the final message. Not for
+# a task with MCP servers. The log gets kinds and counts, no content.
+BROKEN = HERE / "broken.md"
+END_MIN_SEC = 900
+END_TURNS = 12
+END_MAX_FILES = 40
+END_MAX_BYTES = 10_000_000
+END_MAX_TOTAL = 40_000_000
+END_MAX_TEMPLATES = 20
+END_MAX_FINDINGS = 20
+
+
+def is_deliverable(path: str, instruction: str, named: str | None) -> bool:
+  """Tells whether the task text asks for the file at `path`."""
+  name = pathlib.PurePosixPath(path).name
+  if named and (path == named or path.startswith(named.rstrip("/") + "/")):
+    return True
+  return len(name) >= 5 and "." in name[1:] and name in instruction
+
+
+async def end_check(
+    session: taskbridge.Session, since: float
+) -> list[tuple[str, str, str]] | None:
+  """Opens the delivered files and returns the findings of endcheck.
+
+  Args:
+    session: The active task session.
+    since: Unix time of the start of the task.
+
+  Returns:
+    The findings as `(kind, path, detail)`, an empty list when the files are
+    in order, or None when the check could not be made.
+  """
+  named = named_path(session.instruction)
+  roots = [session.workdir]
+  if named and not named.startswith(session.workdir.rstrip("/") + "/"):
+    roots.append(named)
+  where = " ".join(shlex.quote(r) for r in roots)
+  size = f"-size -{END_MAX_BYTES}c"
+  commands = (
+      f"find {where} -xdev -type f -newermt @{int(since)} {size}"
+      " -print 2>/dev/null | head -n 2000",
+      f"find {where} -xdev -type f ! -newermt @{int(since)} {size}"
+      " -ipath '*template*' -print 2>/dev/null | head -n 500",
+  )
+  listed = []
+  try:
+    for command in commands:
+      found = await session.exec(command, timeout_sec=120)
+      if found.get("timed_out"):
+        await session.log("end check: not made, the file search timed out")
+        return None
+      listed.append(str(found.get("output") or "").splitlines())
+  except taskbridge.TaskError as exc:
+    await session.log(f"end check: not made, {str(exc)[:200]}")
+    return None
+  new = [p for p in listed[0] if is_deliverable(p, session.instruction, named)]
+  delivered: dict[str, bytes] = {}
+  total = 0
+  for path in sorted(set(new))[:END_MAX_FILES]:
+    try:
+      data = await session.read_file(path)
+    except taskbridge.TaskError:
+      continue
+    total += len(data)
+    if total > END_MAX_TOTAL:
+      break
+    delivered[path] = data
+  if not delivered:
+    await session.log("end check: no delivered file found by name")
+    return []
+  names = {pathlib.PurePosixPath(p).name for p in delivered}
+  for path, data in delivered.items():
+    if path.lower().endswith(".zip"):
+      try:
+        names |= {
+            pathlib.PurePosixPath(n).name for n in endcheck.members(data)
+        }
+      except Exception:  # a broken archive is a finding of the audit below
+        pass
+  inputs: dict[str, bytes] = {}
+  for path in listed[1]:
+    if len(inputs) >= END_MAX_TEMPLATES:
+      break
+    if pathlib.PurePosixPath(path).name in names and path not in delivered:
+      try:
+        inputs[path] = await session.read_file(path)
+      except taskbridge.TaskError:
+        continue
+  try:
+    findings = endcheck.audit(delivered, inputs, session.instruction)
+  except Exception as exc:  # the check must never break the task
+    await session.log(f"end check: not made, {type(exc).__name__}")
+    return None
+  kinds: dict[str, int] = {}
+  for kind, _, _ in findings:
+    kinds[kind] = kinds.get(kind, 0) + 1
+  await session.log(
+      f"end check: {len(delivered)} files opened, {len(inputs)} templates,"
+      f" findings {json.dumps(kinds, sort_keys=True)}"
+  )
+  return findings
+
+
+def end_check_wanted(session: taskbridge.Session, done: Any) -> bool:
+  """Tells whether the end check runs after the last hermes run `done`."""
+  if os.environ.get("END_CHECK", "0") != "1" or session.mcp_servers:
+    return False
+  if session.cancelled.is_set() or done.stopped or done.code != 0:
+    return False
+  left = session.time_left()
+  return left is None or left >= END_MIN_SEC
+
+
 # Snapshot (PASS_SNAPSHOT "1": dev runs only, never set in an entry that is
 # submitted): before the checker session starts, the files written under the
 # work directory since the task started go to the trial log as a gzip tar in
@@ -530,8 +668,9 @@ class Events:
   answer. The `result` event holds the final answer and token counts.
   """
 
-  def __init__(self, session: taskbridge.Session):
+  def __init__(self, session: taskbridge.Session, quiet: bool = False):
     self.session, self.result, self.tail = session, {}, []
+    self.quiet = quiet  # True: the text is not the session's final message
     self.tools: dict[str, int] = {}  # tool name -> calls, for the log line
 
   async def on_line(self, line: bytes) -> None:
@@ -556,9 +695,10 @@ class Events:
         self.tools[name] = self.tools.get(name, 0) + 1
     elif kind == "text" and isinstance(event.get("text"), str):
       self.tail.append(event["text"])
-      self.session.final_message = (
-          "".join(self.tail).strip() or self.session.final_message
-      )
+      if not self.quiet:
+        self.session.final_message = (
+            "".join(self.tail).strip() or self.session.final_message
+        )
 
   @property
   def answer(self) -> str:
@@ -588,7 +728,7 @@ async def solve(session: taskbridge.Session) -> str:
     (home / "cache").mkdir()
     (home / "cache" / "terminal-output").touch()
     query = home / "task.md"
-    query.write_text(session.instruction)
+    query.write_text(task_text(session))
     provider, model, model_env = model_provider()
     async with taskbridge.Relay(session) as relay:
       # written as JSON, which is valid YAML, so serve.py does not need PyYAML
@@ -615,8 +755,17 @@ async def solve(session: taskbridge.Session) -> str:
       )
       total: dict[str, int] = {}
 
-      async def run_hermes(query: pathlib.Path) -> tuple[Events, Any]:
-        """Runs one hermes session on `query` and adds its tokens to `total`."""
+      async def run_hermes(
+          query: pathlib.Path, resume: str = "", turns: int = 0
+      ) -> tuple[Events, Any]:
+        """Runs hermes on `query` and adds its tokens to `total`.
+
+        Args:
+          query: The file with the text of the user turn.
+          resume: The id of the session to go on with; empty for a new one. Its
+            text does not become the session's final message.
+          turns: The most rounds of tool calls; 0 for `MAX_TURNS`.
+        """
         argv = [
             HERMES,
             "--yolo",
@@ -633,10 +782,14 @@ async def solve(session: taskbridge.Session) -> str:
             "--source",
             "tool",
         ]
+        if resume:
+          argv += ["--resume", resume]
+        if turns:
+          argv += ["--max-turns", str(turns)]
         left = session.time_left()
         if left is not None:
           argv += ["--run-budget", str(run_budget(left))]
-        events = Events(session)
+        events = Events(session, quiet=bool(resume))
         done = await taskbridge.run_process(
             argv,
             session,
@@ -677,13 +830,37 @@ async def solve(session: taskbridge.Session) -> str:
         if note is MISSING:
           text = text.replace("{path}", missing[0])
           text = text.replace("{files}", missing[1])
-        again.write_text(session.instruction + text)
+        again.write_text(task_text(session) + text)
         events, done = await run_hermes(again)
         await session.log(
             f"restart: session {restarts + 1} ended with code {done.code},"
             f" answer {'given' if events.answer else 'not given'}"
         )
         answer = events.answer or session.final_message or answer
+      if end_check_wanted(session, done):
+        findings = await end_check(session, started)
+        resume = str(events.result.get("session_id") or "")
+        if findings and not resume:
+          await session.log("end check: no session id, no repair")
+        elif findings:
+          # the answer of the work session stays the final message
+          session.final_message = answer
+          await send_snapshot(session, started)
+          lines = "\n".join(
+              f"- `{path}`: {detail}"
+              for _, path, detail in findings[:END_MAX_FINDINGS]
+          )
+          note = home / "broken.md"
+          note.write_text(
+              BROKEN.read_text(encoding="utf-8").replace("{findings}", lines)
+          )
+          _, done3 = await run_hermes(note, resume=resume, turns=END_TURNS)
+          after = await end_check(session, started)
+          await session.log(
+              f"end check: repair ended with code {done3.code},"
+              f" findings after {'unknown' if after is None else len(after)}"
+          )
+          session.final_message = answer
       if second_pass_wanted(session, done):
         # if the checker gives no answer, the first answer stays
         session.final_message = answer
