@@ -37,12 +37,19 @@ def norm(name):
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
 
-def text_of(data):
-    return data.decode("utf-8-sig")
+def text_of(data, strict=True):
+    """The text of a file. strict: UTF-8 only (JSON). Not strict: a file from an office tool may hold
+    single bytes of Windows-1252 (a degree sign, a dash); that is not a fault of a .csv, .md or .txt file."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if strict:
+            raise
+        return data.decode("cp1252", "replace")
 
 
 def csv_header(data):
-    rows = list(csv.reader(io.StringIO(text_of(data))))
+    rows = list(csv.reader(io.StringIO(text_of(data, False))))
     return (rows[0] if rows else []), max(len(rows) - 1, 0)
 
 
@@ -56,7 +63,7 @@ def cells(name, data):
     """The text cells of a .csv or .xlsx file (without the header row of a .csv)."""
     ext = PurePosixPath(name).suffix.lower()
     if ext == ".csv":
-        return [c for row in list(csv.reader(io.StringIO(text_of(data))))[1:] for c in row]
+        return [c for row in list(csv.reader(io.StringIO(text_of(data, False))))[1:] for c in row]
     if ext != ".xlsx":
         return []
     out = []
@@ -126,7 +133,7 @@ def opens(path, data):
             if not data.startswith(MAGIC[ext]):
                 return "wrong file signature"
         elif ext in (".md", ".txt"):
-            if not text_of(data).strip():
+            if not text_of(data, False).strip():
                 return "only white space"
     except Exception as e:  # any parser error is the finding
         return f"{type(e).__name__}: {str(e)[:120]}"
@@ -137,7 +144,9 @@ def stated_columns(instruction):
     """File name -> column names, from lines of the task text that name a .csv file and then columns.
 
     Only a line of a table whose text has the word 'column' in its header line is used, or a line
-    that itself has the word 'column'. The names are the back-quoted words after the file name."""
+    that itself has the word 'column'. The names are the back-quoted words after the file name. A name
+    is one word without a space (letters, digits, "_", "-"). Outside a table the text in brackets is not
+    read: it holds sources, not columns."""
     out, table_has_columns = {}, False
     for line in instruction.splitlines():
         if not line.lstrip().startswith("|"):
@@ -147,8 +156,10 @@ def stated_columns(instruction):
         m = re.search(r"`([^`\s]+\.csv)`", line)
         if not m or not (table_has_columns or "column" in line.lower()):
             continue
-        names = [n for n in re.findall(r"`([^`]+)`", line[m.end():]) if re.fullmatch(r"[A-Za-z][\w .\-/%()]*", n)
-                 and "." not in n]
+        rest = line[m.end():]
+        if not line.lstrip().startswith("|"):
+            rest = re.sub(r"\([^()]*\)", " ", rest)
+        names = [n for n in re.findall(r"`([^`]+)`", rest) if re.fullmatch(r"[A-Za-z_][\w\-]*", n)]
         if names:
             out.setdefault(PurePosixPath(m.group(1)).name, names)
     return out
