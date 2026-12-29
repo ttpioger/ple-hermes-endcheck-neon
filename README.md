@@ -8,9 +8,13 @@ organisers' sample `sample_submissions/hermes-opus`. `taskbridge.py`,
 
 ## What the entry adds to the sample
 
-All parts are general. No file of the entry holds content of a task. The harness
-never reads a grader file. The log lines of the entry hold counts and states
-only, no text of a task and no content of a file.
+All parts are general. No file of the harness holds content of a task; only
+`artifacts/`, the exported results of the public dev tasks, does, and the harness
+never reads it. The harness never reads a grader file. The log lines that our
+code adds hold counts, states and, after a fault, a short error message. As in
+the sample, the error output of Hermes also goes to the task log.
+
+These parts are insurance. We measured no score gain from them on Gemini 4 Neon.
 
 | Part | Switch in `submission.yaml` | What it does |
 |---|---|---|
@@ -32,8 +36,10 @@ session stays the final message.
 A delivered file is a new file whose name the task text contains, or a new file
 under the one deliverable path that the task text names.
 
-- A file that does not open as its format (JSON, CSV, zip and its members, Office
-  and OpenDocument files, PDF, DXF, XML, SVG, pictures, empty text files).
+- A file that does not parse as its format (JSON, CSV, zip and its members, XML,
+  SVG, the main part of Office and OpenDocument files) or that is empty.
+- A PDF, DXF or picture without the marks of its format. The content of these
+  files is not read, so a damaged file with correct marks passes.
 - A name that is missing against a template of the task with the same file name
   (keys of a JSON template, columns of a CSV template, sheets of an XLSX template).
 - A column that the task text states for a CSV file and that the file does not have.
@@ -50,7 +56,8 @@ For each task, `serve.py`:
 2. Starts a `taskbridge.Relay`, so the `hermes` subprocess reaches the task container over local HTTP.
 3. Runs `hermes chat --query-file <instruction> --format stream-json` with a `--run-budget`, so Hermes's wrap-up notice arrives before the task deadline.
 4. Applies the restart guards, then the end check.
-5. Returns the final answer as `final_message` and reports the token usage.
+5. Returns the final answer as `final_message` and, after a normal end, reports
+   the token usage. After an exception or a cancel no usage is reported.
 
 The `task_env/` plugin is a Hermes terminal backend. It runs every shell command
 in the task container through the relay. Hermes's file tools use the terminal
