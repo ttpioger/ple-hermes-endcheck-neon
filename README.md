@@ -96,9 +96,11 @@ as decided before it started.
 
 The files that the agent delivered are in `artifacts/`, one folder per task.
 `artifacts/manifest.json` holds the scores and the hash of every harness file at
-the time of the run. Two things differ from that state, and neither changes what
-runs: `README.md` was edited, and `harness.py` was added, which the server does not
-load. The manifest names commit `9c097f4`. In this history it is `33c599d`: we
+the time of the run. Three things differ from that state, and none changes what
+runs: `README.md` was edited, `harness.py` was added, which the server does not
+load, and the folder `reproduce/` was added, which the harness does not read. The
+kit therefore prints the warning "the harness changed after these artifacts were
+made" and names these files. The manifest names commit `9c097f4`. In this history it is `33c599d`: we
 rewrote the commits once, only to replace the author's e-mail address.
 
 ## Setup and reproduction
@@ -145,11 +147,12 @@ You need Linux with [Docker](https://docs.docker.com/engine/install/),
 
    The scores are printed and written to `runs/<name>-<time>/results.json`.
 
-How our run differs from these commands:
+How our run differs from these commands (scripts and exact steps: [`reproduce/README.md`](reproduce/README.md)):
 
 - **Model route.** Neon ran through OpenRouter (Google AI Studio, "flex" tier) behind
   a local pass-through proxy, not through the kit's proxy. The judge was called at
-  Anthropic's API.
+  Anthropic's API. The proxy, its offline test and the settings file are in
+  `reproduce/neon_proxy/`.
 - **Dataset.** We used commit `a10b6d1b56534e2b029615b9df903e13d0a20ad7`. The kit takes
   the latest commit; to fix it, download that commit and pass its `tasks/` folder
   with `--tasks-dir`.
@@ -158,7 +161,7 @@ How our run differs from these commands:
   `backfeed-energization-reply`, `solar-supplemental-review` and
   `solar-witness-test-package`. We corrected their start-up only (one user-creation
   fault, longer waiting limits, two prebuilt images). Applications, data and graders
-  are unchanged.
+  are unchanged. `reproduce/office_tasks/patch_office_tasks.sh` makes the same changes.
 - **Build time.** The evaluator allows one hour to build a task environment. Some
   took longer on our computer, so we built them first with `docker build`. The images
   of the office tasks take 23 to 32 GB each.
@@ -195,6 +198,7 @@ off (`DISABLED_TOOLSETS` in `serve.py`).
 | `taskbridge.py` | Serve protocol and local HTTP relay (from the sample) |
 | `thinking_patch.py` | Install-time patch of the sample; it has an effect only for Claude models |
 | `artifacts/` | The exported results of the 29 dev tasks; not read by the harness |
+| `reproduce/` | What our own dev run used in addition: the OpenRouter proxy, the start-up fixes of five tasks, the offline test; not read by the harness |
 | `LICENSE` | Apache License 2.0 |
 
 `serve.py` needs only `websockets`, which the lock file of `hermes-agent`
@@ -203,8 +207,9 @@ installs. No other dependency is added.
 ## Tests
 
 We tested the end check and the guards offline, with the real `hermes` program and
-a scripted model. The test script is part of our run scripts, not of this
-repository. It covers clean files, a broken JSON file, cells with words in
+a scripted model. The test of the end check is `reproduce/tests/e2e.py`
+(`reproduce/README.md`, section 3, has the commands; expected result: 10 of 10 cases
+pass). The test of the restart guards is not in this repository. The end-check test covers clean files, a broken JSON file, cells with words in
 place of values, a missing template name, a repair that fails, the limit of 12
 rounds, the switch off, an MCP task, scratch files, and too little time left.
 
